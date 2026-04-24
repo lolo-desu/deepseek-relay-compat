@@ -1,0 +1,27 @@
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Local secrets and environment files
+.env
+.env.*
+*.env
+*.env.*
+!relay-openai-compat.env.example
+
+# Local logs and temp output
+*.log
+.pytest_cache/
+
+# User-specific local config outside the publishable relay scope
+reports/
+
+# Unrelated local projects/scripts that should not be part of the relay repo
+scrimba-subtitle-replacer/
+ddg_search.py
+parse_scrimba.py
+parse_scrimba2.py
+script.py
+test_parse.py
+translate_srt_openai_compat.py
+.mcp.json
