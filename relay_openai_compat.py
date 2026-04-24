@@ -3,6 +3,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import threading
 import uuid
 import urllib.error
@@ -52,6 +53,111 @@ def _normalize_tool_calls(tool_calls):
             if key != "index"
         }
     return tool_calls
+
+
+_DSML_TOOL_CALLS_RE = re.compile(
+    r"<\s*[\|｜]DSML[\|｜]tool_calls\s*>[\s\S]*?<\s*/\s*[\|｜]DSML[\|｜]tool_calls\s*>",
+    re.IGNORECASE,
+)
+_DSML_INVOKE_RE = re.compile(
+    r"<\s*[\|｜]DSML[\|｜]invoke\b([^>]*)>([\s\S]*?)<\s*/\s*[\|｜]DSML[\|｜]invoke\s*>",
+    re.IGNORECASE,
+)
+_DSML_PARAMETER_RE = re.compile(
+    r"<\s*[\|｜]DSML[\|｜]parameter\b([^>]*)>([\s\S]*?)<\s*/\s*[\|｜]DSML[\|｜]parameter\s*>",
+    re.IGNORECASE,
+)
+_DSML_ATTR_RE = re.compile(r'(\w+)="([\s\S]*?)"')
+
+
+def _parse_dsml_attributes(raw_attrs):
+    return {key: value for key, value in _DSML_ATTR_RE.findall(raw_attrs or "")}
+
+
+def _parse_dsml_parameter_value(raw_value, attrs):
+    value = (raw_value or "").strip()
+    if attrs.get("json") == "true":
+        try:
+            return json.loads(value)
+        except json.JSONDecodeError:
+            return value
+    if attrs.get("string") == "true":
+        return value
+    if value == "true":
+        return True
+    if value == "false":
+        return False
+    if re.fullmatch(r"-?\d+(?:\.\d+)?", value):
+        return float(value) if "." in value else int(value)
+    return value
+
+
+def _extract_dsml_tool_calls(content):
+    if not isinstance(content, str) or "DSML" not in content:
+        return []
+
+    tool_calls = []
+    for raw_attrs, raw_body in _DSML_INVOKE_RE.findall(content):
+        attrs = _parse_dsml_attributes(raw_attrs)
+        name = attrs.get("name")
+        if not name:
+            continue
+
+        arguments = {}
+        for param_attrs_raw, param_value_raw in _DSML_PARAMETER_RE.findall(raw_body):
+            param_attrs = _parse_dsml_attributes(param_attrs_raw)
+            param_name = param_attrs.get("name")
+            if not param_name:
+                continue
+            arguments[param_name] = _parse_dsml_parameter_value(param_value_raw, param_attrs)
+
+        tool_calls.append(
+            {
+                "id": f"call_{uuid.uuid4().hex[:24]}",
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": json.dumps(arguments, ensure_ascii=False),
+                },
+            }
+        )
+
+    return tool_calls
+
+
+def _strip_dsml_tool_calls(content):
+    if not isinstance(content, str):
+        return content
+    return _DSML_TOOL_CALLS_RE.sub("", content).strip()
+
+
+def _normalize_upstream_message(message):
+    if not isinstance(message, dict):
+        return message, False
+
+    if message.get("tool_calls"):
+        return message, False
+
+    extracted_tool_calls = _extract_dsml_tool_calls(message.get("content"))
+    if not extracted_tool_calls:
+        return message, False
+
+    normalized = copy.deepcopy(message)
+    normalized["content"] = _strip_dsml_tool_calls(normalized.get("content"))
+    normalized["tool_calls"] = extracted_tool_calls
+    return normalized, True
+
+
+def _normalize_upstream_payload(payload):
+    normalized = copy.deepcopy(payload)
+    for choice in normalized.get("choices", []):
+        message = choice.get("message")
+        normalized_message, extracted = _normalize_upstream_message(message)
+        if isinstance(normalized_message, dict):
+            choice["message"] = normalized_message
+        if extracted and choice.get("finish_reason") in {None, "stop"}:
+            choice["finish_reason"] = "tool_calls"
+    return normalized
 
 
 class ReasoningCache:
@@ -764,23 +870,25 @@ def _forward_anthropic_stream(handler, request, model_id):
 def _forward_json(handler, request):
     with urllib.request.urlopen(request, timeout=300) as response:
         raw_body = response.read()
-        payload = json.loads(raw_body.decode("utf-8"))
+        payload = _normalize_upstream_payload(json.loads(raw_body.decode("utf-8")))
         for choice in payload.get("choices", []):
             message = choice.get("message")
             if isinstance(message, dict):
                 handler.server.reasoning_cache.store_from_message(message)
 
+        body = _json_bytes(payload)
+
         handler.send_response(response.status)
         handler.send_header("Content-Type", response.headers.get("Content-Type", "application/json; charset=utf-8"))
-        handler.send_header("Content-Length", str(len(raw_body)))
+        handler.send_header("Content-Length", str(len(body)))
         handler.end_headers()
-        handler.wfile.write(raw_body)
+        handler.wfile.write(body)
 
 
 def _forward_anthropic_json(handler, request, model_id):
     with urllib.request.urlopen(request, timeout=300) as response:
         raw_body = response.read()
-        payload = json.loads(raw_body.decode("utf-8"))
+        payload = _normalize_upstream_payload(json.loads(raw_body.decode("utf-8")))
         for choice in payload.get("choices", []):
             message = choice.get("message")
             if isinstance(message, dict):

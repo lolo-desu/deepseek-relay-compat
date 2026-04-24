@@ -149,6 +149,39 @@ class StubUpstreamHandler(BaseHTTPRequestHandler):
                 self.wfile.write(encoded)
                 return
 
+            if body.get("messages", [{}])[-1].get("content") == "dsml tool please":
+                response_body = {
+                    "id": "chatcmpl-dsml-tool",
+                    "object": "chat.completion",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": (
+                                    "<｜DSML｜tool_calls>\n"
+                                    "<｜DSML｜invoke name=\"shell_exec\">\n"
+                                    "<｜DSML｜parameter name=\"command\" string=\"true\">"
+                                    "ps aux | grep -i chrom | grep -v grep"
+                                    "</｜DSML｜parameter>\n"
+                                    "</｜DSML｜invoke>\n"
+                                    "</｜DSML｜tool_calls>"
+                                ),
+                                "reasoning_content": "need-tool-thought",
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 12},
+                }
+                encoded = json.dumps(response_body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+                return
+
             response_body = {
                 "id": "chatcmpl-test",
                 "object": "chat.completion",
@@ -369,6 +402,35 @@ class RelayServerTest(unittest.TestCase):
         upstream_request = self.upstream_server.requests[-1]
         assistant_message = upstream_request["body"]["messages"][1]
         self.assertEqual(assistant_message["reasoning_content"], "need-tool-thought")
+
+    def test_dsml_tool_calls_are_normalized_to_openai_tool_calls(self):
+        with self._request(
+            "/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "dsml tool please"}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "shell_exec",
+                            "description": "Run shell command",
+                            "parameters": {"type": "object", "properties": {"command": {"type": "string"}}},
+                        },
+                    }
+                ],
+            },
+        ) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+
+        choice = payload["choices"][0]
+        message = choice["message"]
+        self.assertEqual(choice["finish_reason"], "tool_calls")
+        self.assertEqual(message["content"], "")
+        self.assertEqual(message["tool_calls"][0]["function"]["name"], "shell_exec")
+        self.assertEqual(
+            json.loads(message["tool_calls"][0]["function"]["arguments"]),
+            {"command": "ps aux | grep -i chrom | grep -v grep"},
+        )
 
     def test_anthropic_messages_map_to_upstream_chat_completions(self):
         with self._anthropic_request(
