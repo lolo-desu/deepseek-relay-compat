@@ -38,11 +38,58 @@ class StubUpstreamHandler(BaseHTTPRequestHandler):
                         'data: [DONE]\n\n',
                     ]
                 elif last_message_content == "stream tool please":
+                    first_tool_chunk = {
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_bili",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "bilibili_transcript",
+                                                "arguments": '{"bvid":"BV1',
+                                            },
+                                        }
+                                    ]
+                                },
+                            }
+                        ]
+                    }
+                    second_tool_chunk = {
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "function": {
+                                                "arguments": 'GN4y1M7P5"}',
+                                            },
+                                        }
+                                    ]
+                                },
+                            }
+                        ]
+                    }
+                    finish_chunk = {
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": "tool_calls",
+                            }
+                        ],
+                        "usage": {"completion_tokens": 12},
+                    }
                     chunks = [
                         f'data: {json.dumps({"choices": [{"index": 0, "delta": {"role": "assistant"}}]})}\n\n',
-                        f'data: {json.dumps({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_bili", "type": "function", "function": {"name": "bilibili_transcript", "arguments": "{\"bvid\":\"BV1"}}]}}]})}\n\n',
-                        f'data: {json.dumps({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "GN4y1M7P5\"}"}}]}}]})}\n\n',
-                        f'data: {json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}], "usage": {"completion_tokens": 12}})}\n\n',
+                        f'data: {json.dumps(first_tool_chunk)}\n\n',
+                        f'data: {json.dumps(second_tool_chunk)}\n\n',
+                        f'data: {json.dumps(finish_chunk)}\n\n',
                         'data: [DONE]\n\n',
                     ]
                 else:
@@ -76,8 +123,10 @@ class StubUpstreamHandler(BaseHTTPRequestHandler):
                             "message": {
                                 "role": "assistant",
                                 "content": "",
+                                "reasoning_content": "need-tool-thought",
                                 "tool_calls": [
                                     {
+                                        "index": 0,
                                         "id": "call_bili",
                                         "type": "function",
                                         "function": {
@@ -200,13 +249,13 @@ class RelayServerTest(unittest.TestCase):
 
         self.assertEqual(payload["data"][0]["id"], "deepseek-v4-pro【神秘渠道】")
 
-    def test_default_models_endpoint_is_anthropic_alias_even_without_header(self):
+    def test_default_models_endpoint_returns_configured_model(self):
         import urllib.request
 
         with urllib.request.urlopen(f"http://127.0.0.1:{self.relay_port}/v1/models", timeout=10) as response:
             payload = json.loads(response.read().decode("utf-8"))
 
-        self.assertEqual(payload["data"][0]["id"], ANTHROPIC_ALIAS_MODEL)
+        self.assertEqual(payload["data"][0]["id"], "deepseek-v4-pro【神秘渠道】")
 
     def test_duplicate_v1_prefix_is_normalized_for_models(self):
         import urllib.request
@@ -214,7 +263,7 @@ class RelayServerTest(unittest.TestCase):
         with urllib.request.urlopen(f"http://127.0.0.1:{self.relay_port}/v1/v1/models", timeout=10) as response:
             payload = json.loads(response.read().decode("utf-8"))
 
-        self.assertEqual(payload["data"][0]["id"], ANTHROPIC_ALIAS_MODEL)
+        self.assertEqual(payload["data"][0]["id"], "deepseek-v4-pro【神秘渠道】")
 
     def test_anthropic_models_endpoint_returns_anthropic_shape(self):
         with self._anthropic_request("/v1/models") as response:
@@ -272,6 +321,54 @@ class RelayServerTest(unittest.TestCase):
         upstream_request = self.upstream_server.requests[-1]
         assistant_message = upstream_request["body"]["messages"][1]
         self.assertEqual(assistant_message["reasoning_content"], "cached-thought")
+
+    def test_tool_call_followup_reinjects_reasoning_content_without_index(self):
+        with self._request(
+            "/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "tool please"}],
+                "tools": [
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "bilibili_transcript",
+                            "description": "Lookup transcript",
+                            "parameters": {"type": "object", "properties": {"bvid": {"type": "string"}}},
+                        },
+                    }
+                ],
+            },
+        ) as response:
+            json.loads(response.read().decode("utf-8"))
+
+        with self._request(
+            "/v1/chat/completions",
+            {
+                "messages": [
+                    {"role": "user", "content": "tool please"},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_bili",
+                                "type": "function",
+                                "function": {
+                                    "name": "bilibili_transcript",
+                                    "arguments": '{"bvid":"BV1GN4y1M7P5"}',
+                                },
+                            }
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": "call_bili", "content": "transcript"},
+                ]
+            },
+        ) as response:
+            json.loads(response.read().decode("utf-8"))
+
+        upstream_request = self.upstream_server.requests[-1]
+        assistant_message = upstream_request["body"]["messages"][1]
+        self.assertEqual(assistant_message["reasoning_content"], "need-tool-thought")
 
     def test_anthropic_messages_map_to_upstream_chat_completions(self):
         with self._anthropic_request(
@@ -349,9 +446,11 @@ class RelayServerTest(unittest.TestCase):
         self.assertEqual(upstream_request["body"]["tool_choice"]["function"]["name"], "bilibili_transcript")
         self.assertEqual(upstream_request["body"]["tools"][0]["function"]["name"], "bilibili_transcript")
         self.assertEqual(payload["stop_reason"], "tool_use")
-        self.assertEqual(payload["content"][0]["type"], "tool_use")
-        self.assertEqual(payload["content"][0]["name"], "bilibili_transcript")
-        self.assertEqual(payload["content"][0]["input"]["bvid"], "BV1GN4y1M7P5")
+        self.assertEqual(payload["content"][0]["type"], "thinking")
+        self.assertEqual(payload["content"][0]["thinking"], "need-tool-thought")
+        self.assertEqual(payload["content"][1]["type"], "tool_use")
+        self.assertEqual(payload["content"][1]["name"], "bilibili_transcript")
+        self.assertEqual(payload["content"][1]["input"]["bvid"], "BV1GN4y1M7P5")
 
     def test_anthropic_tool_loop_keeps_reasoning_content_after_last_user(self):
         with self._anthropic_request(

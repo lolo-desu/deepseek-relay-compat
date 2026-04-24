@@ -36,10 +36,22 @@ def _message_key(message):
     normalized = {
         "role": message.get("role"),
         "content": message.get("content"),
-        "tool_calls": message.get("tool_calls"),
+        "tool_calls": _normalize_tool_calls(message.get("tool_calls")),
     }
     payload = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _normalize_tool_calls(tool_calls):
+    if isinstance(tool_calls, list):
+        return [_normalize_tool_calls(item) for item in tool_calls]
+    if isinstance(tool_calls, dict):
+        return {
+            key: _normalize_tool_calls(value)
+            for key, value in tool_calls.items()
+            if key != "index"
+        }
+    return tool_calls
 
 
 class ReasoningCache:
@@ -908,7 +920,8 @@ class RelayHandler(BaseHTTPRequestHandler):
             _send_json(self, 200, _models_payload(self))
             return
         if path in {"/v1/models", "/models"}:
-            _send_json(self, 200, _anthropic_models_payload(self))
+            payload = _anthropic_models_payload(self) if _is_anthropic_request(self) else _models_payload(self)
+            _send_json(self, 200, payload)
             return
         if path.startswith("/v1/models/"):
             model_id = urllib.parse.unquote(path.rsplit("/", 1)[-1])
