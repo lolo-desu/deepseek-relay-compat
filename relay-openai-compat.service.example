@@ -1,0 +1,15 @@
+[Unit]
+Description=Anthropic/OpenAI relay for DeepSeek via OneAPI
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/apps/deepseek-relay
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=%h/.config/opencode/relay-openai-compat.env
+ExecStart=/usr/bin/python3 %h/apps/deepseek-relay/relay_openai_compat.py --host 127.0.0.1 --port 8787 --upstream-base-url https://oneapi.hakoyu.com/v1 --upstream-model 'deepseek-v4-pro【神秘渠道】' --upstream-api-key-env CLAUDECODE_ONEAPI_API_KEY
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
