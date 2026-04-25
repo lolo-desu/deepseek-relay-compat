@@ -227,7 +227,7 @@ class RelayServerTest(unittest.TestCase):
             host="127.0.0.1",
             port=0,
             upstream_base_url=f"http://127.0.0.1:{upstream_port}/v1",
-            upstream_model="deepseek-v4-pro【神秘渠道】",
+            upstream_model="your-model-name",
             upstream_api_key_env=TEST_API_KEY_ENV,
         )
         cls.relay_thread = threading.Thread(target=cls.relay_server.serve_forever, daemon=True)
@@ -280,7 +280,7 @@ class RelayServerTest(unittest.TestCase):
         with urllib.request.urlopen(f"http://127.0.0.1:{self.relay_port}/openai/v1/models", timeout=10) as response:
             payload = json.loads(response.read().decode("utf-8"))
 
-        self.assertEqual(payload["data"][0]["id"], "deepseek-v4-pro【神秘渠道】")
+        self.assertEqual(payload["data"][0]["id"], "your-model-name")
 
     def test_default_models_endpoint_returns_configured_model(self):
         import urllib.request
@@ -288,7 +288,7 @@ class RelayServerTest(unittest.TestCase):
         with urllib.request.urlopen(f"http://127.0.0.1:{self.relay_port}/v1/models", timeout=10) as response:
             payload = json.loads(response.read().decode("utf-8"))
 
-        self.assertEqual(payload["data"][0]["id"], "deepseek-v4-pro【神秘渠道】")
+        self.assertEqual(payload["data"][0]["id"], "your-model-name")
 
     def test_duplicate_v1_prefix_is_normalized_for_models(self):
         import urllib.request
@@ -296,7 +296,7 @@ class RelayServerTest(unittest.TestCase):
         with urllib.request.urlopen(f"http://127.0.0.1:{self.relay_port}/v1/v1/models", timeout=10) as response:
             payload = json.loads(response.read().decode("utf-8"))
 
-        self.assertEqual(payload["data"][0]["id"], "deepseek-v4-pro【神秘渠道】")
+        self.assertEqual(payload["data"][0]["id"], "your-model-name")
 
     def test_anthropic_models_endpoint_returns_anthropic_shape(self):
         with self._anthropic_request("/v1/models") as response:
@@ -329,7 +329,7 @@ class RelayServerTest(unittest.TestCase):
         upstream_request = self.upstream_server.requests[-1]
         self.assertEqual(upstream_request["path"], "/v1/chat/completions")
         self.assertEqual(upstream_request["authorization"], "Bearer test-secret")
-        self.assertEqual(upstream_request["body"]["model"], "deepseek-v4-pro【神秘渠道】")
+        self.assertEqual(upstream_request["body"]["model"], "your-model-name")
         self.assertEqual(payload["choices"][0]["message"]["reasoning_content"], "cached-thought")
 
     def test_reasoning_content_is_reinjected_on_followup_turn(self):
@@ -446,7 +446,7 @@ class RelayServerTest(unittest.TestCase):
             payload = json.loads(response.read().decode("utf-8"))
 
         upstream_request = self.upstream_server.requests[-1]
-        self.assertEqual(upstream_request["body"]["model"], "deepseek-v4-pro【神秘渠道】")
+        self.assertEqual(upstream_request["body"]["model"], "your-model-name")
         self.assertEqual(upstream_request["body"]["messages"][0], {"role": "system", "content": "system prompt"})
         self.assertEqual(upstream_request["body"]["messages"][1], {"role": "user", "content": "hello"})
         self.assertEqual(payload["type"], "message")

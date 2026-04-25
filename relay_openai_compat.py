@@ -14,8 +14,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
-DEFAULT_UPSTREAM_BASE_URL = "https://oneapi.hakoyu.com/v1"
-DEFAULT_UPSTREAM_MODEL = "deepseek-v4-pro【神秘渠道】"
+DEFAULT_UPSTREAM_BASE_URL = "https://your-upstream.example.com/v1"
+DEFAULT_UPSTREAM_MODEL = "your-model-name"
 DEFAULT_UPSTREAM_API_KEY_ENV = "CLAUDECODE_ONEAPI_API_KEY"
 DEFAULT_ANTHROPIC_MODEL_ALIASES = (
     "claude-sonnet-4-5",

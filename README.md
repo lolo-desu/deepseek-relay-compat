@@ -47,8 +47,8 @@ Current defaults in code:
 
 - Host: `127.0.0.1`
 - Port: `8787`
-- Upstream base URL: `https://oneapi.hakoyu.com/v1`
-- Upstream model: `deepseek-v4-pro【神秘渠道】`
+- Upstream base URL: `https://your-upstream.example.com/v1`
+- Upstream model: `your-model-name`
 - Upstream API key env var: `CLAUDECODE_ONEAPI_API_KEY`
 - Public Anthropic aliases:
   - `claude-sonnet-4-5`
@@ -68,8 +68,8 @@ Then start the relay:
 python relay_openai_compat.py \
   --host 127.0.0.1 \
   --port 8787 \
-  --upstream-base-url https://oneapi.hakoyu.com/v1 \
-  --upstream-model 'deepseek-v4-pro【神秘渠道】' \
+    --upstream-base-url https://your-upstream.example.com/v1 \
+  --upstream-model 'your-model-name' \
   --upstream-api-key-env CLAUDECODE_ONEAPI_API_KEY
 ```
 
