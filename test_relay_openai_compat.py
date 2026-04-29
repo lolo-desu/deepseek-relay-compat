@@ -229,6 +229,8 @@ class RelayServerTest(unittest.TestCase):
             upstream_base_url=f"http://127.0.0.1:{upstream_port}/v1",
             upstream_model="your-model-name",
             upstream_api_key_env=TEST_API_KEY_ENV,
+            allowed_models=("your-model-name", "public-model", ANTHROPIC_ALIAS_MODEL),
+            relay_api_key="relay-secret",
         )
         cls.relay_thread = threading.Thread(target=cls.relay_server.serve_forever, daemon=True)
         cls.relay_thread.start()
@@ -251,7 +253,7 @@ class RelayServerTest(unittest.TestCase):
         request = urllib.request.Request(
             f"http://127.0.0.1:{self.relay_port}{path}",
             data=json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "Authorization": "Bearer relay-secret"},
             method="POST",
         )
         return urllib.request.urlopen(request, timeout=10)
@@ -268,7 +270,7 @@ class RelayServerTest(unittest.TestCase):
             headers={
                 "Content-Type": "application/json",
                 "anthropic-version": "2023-06-01",
-                "x-api-key": "dummy",
+                "x-api-key": "relay-secret",
             },
             method="POST" if body is not None else "GET",
         )
@@ -277,7 +279,11 @@ class RelayServerTest(unittest.TestCase):
     def test_models_endpoint_returns_configured_model(self):
         import urllib.request
 
-        with urllib.request.urlopen(f"http://127.0.0.1:{self.relay_port}/openai/v1/models", timeout=10) as response:
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.relay_port}/openai/v1/models",
+            headers={"Authorization": "Bearer relay-secret"},
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
             payload = json.loads(response.read().decode("utf-8"))
 
         self.assertEqual(payload["data"][0]["id"], "your-model-name")
@@ -285,7 +291,11 @@ class RelayServerTest(unittest.TestCase):
     def test_default_models_endpoint_returns_configured_model(self):
         import urllib.request
 
-        with urllib.request.urlopen(f"http://127.0.0.1:{self.relay_port}/v1/models", timeout=10) as response:
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.relay_port}/v1/models",
+            headers={"Authorization": "Bearer relay-secret"},
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
             payload = json.loads(response.read().decode("utf-8"))
 
         self.assertEqual(payload["data"][0]["id"], "your-model-name")
@@ -293,7 +303,11 @@ class RelayServerTest(unittest.TestCase):
     def test_duplicate_v1_prefix_is_normalized_for_models(self):
         import urllib.request
 
-        with urllib.request.urlopen(f"http://127.0.0.1:{self.relay_port}/v1/v1/models", timeout=10) as response:
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.relay_port}/v1/v1/models",
+            headers={"Authorization": "Bearer relay-secret"},
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
             payload = json.loads(response.read().decode("utf-8"))
 
         self.assertEqual(payload["data"][0]["id"], "your-model-name")
@@ -322,7 +336,7 @@ class RelayServerTest(unittest.TestCase):
     def test_non_stream_request_forces_model_and_forwards_api_key(self):
         with self._request(
             "/v1/chat/completions",
-            {"model": "ignored", "messages": [{"role": "user", "content": "hi"}]},
+            {"messages": [{"role": "user", "content": "hi"}]},
         ) as response:
             payload = json.loads(response.read().decode("utf-8"))
 
@@ -330,7 +344,46 @@ class RelayServerTest(unittest.TestCase):
         self.assertEqual(upstream_request["path"], "/v1/chat/completions")
         self.assertEqual(upstream_request["authorization"], "Bearer test-secret")
         self.assertEqual(upstream_request["body"]["model"], "your-model-name")
+        self.assertEqual(payload["model"], "your-model-name")
         self.assertEqual(payload["choices"][0]["message"]["reasoning_content"], "cached-thought")
+
+    def test_non_stream_response_uses_requested_public_model_name(self):
+        with self._request(
+            "/v1/chat/completions",
+            {"model": "public-model", "messages": [{"role": "user", "content": "hi"}]},
+        ) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+
+        upstream_request = self.upstream_server.requests[-1]
+        self.assertEqual(upstream_request["body"]["model"], "public-model")
+        self.assertEqual(payload["model"], "public-model")
+
+    def test_disallowed_model_is_rejected(self):
+        import urllib.error
+
+        with self.assertRaises(urllib.error.HTTPError) as context:
+            self._request(
+                "/v1/chat/completions",
+                {"model": "not-allowed", "messages": [{"role": "user", "content": "hi"}]},
+            )
+
+        self.assertEqual(context.exception.code, 400)
+        payload = json.loads(context.exception.read().decode("utf-8"))
+        self.assertIn("Model not allowed", payload["error"]["message"])
+
+    def test_anthropic_request_accepts_x_api_key_auth(self):
+        with self._anthropic_request(
+            "/v1/messages",
+            {
+                "model": ANTHROPIC_ALIAS_MODEL,
+                "max_tokens": 32,
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+            },
+        ) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+
+        self.assertEqual(payload["type"], "message")
+        self.assertEqual(payload["model"], ANTHROPIC_ALIAS_MODEL)
 
     def test_reasoning_content_is_reinjected_on_followup_turn(self):
         with self._request(
@@ -471,7 +524,7 @@ class RelayServerTest(unittest.TestCase):
             headers={
                 "Content-Type": "application/json",
                 "anthropic-version": "2023-06-01",
-                "x-api-key": "dummy",
+                "x-api-key": "relay-secret",
             },
             method="POST",
         )
@@ -614,7 +667,7 @@ class RelayServerTest(unittest.TestCase):
         ) as response:
             stream_text = response.read().decode("utf-8")
 
-        self.assertIn('data: {"choices":[{"index":0,"delta":{"content":"hello"}}]}', stream_text)
+        self.assertIn('data: {"choices":[{"index":0,"delta":{"content":"hello"}}],"model":"your-model-name"}', stream_text)
 
         with self._request(
             "/v1/chat/completions",
@@ -631,6 +684,15 @@ class RelayServerTest(unittest.TestCase):
         upstream_request = self.upstream_server.requests[-1]
         assistant_message = upstream_request["body"]["messages"][1]
         self.assertEqual(assistant_message["reasoning_content"], "internal-thought")
+
+    def test_streaming_response_uses_requested_public_model_name(self):
+        with self._request(
+            "/v1/chat/completions",
+            {"model": "public-model", "messages": [{"role": "user", "content": "stream please"}], "stream": True},
+        ) as response:
+            stream_text = response.read().decode("utf-8")
+
+        self.assertIn('"model":"public-model"', stream_text)
 
     def test_anthropic_stream_is_translated_to_anthropic_sse(self):
         with self._anthropic_request(

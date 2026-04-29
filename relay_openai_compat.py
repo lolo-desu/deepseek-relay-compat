@@ -17,6 +17,8 @@ DEFAULT_PORT = 8787
 DEFAULT_UPSTREAM_BASE_URL = "https://your-upstream.example.com/v1"
 DEFAULT_UPSTREAM_MODEL = "your-model-name"
 DEFAULT_UPSTREAM_API_KEY_ENV = "CLAUDECODE_ONEAPI_API_KEY"
+DEFAULT_ALLOWED_MODELS = ("your-model-name",)
+DEFAULT_RELAY_API_KEY = ""
 DEFAULT_ANTHROPIC_MODEL_ALIASES = (
     "claude-sonnet-4-5",
     "claude-3-7-sonnet-20250219",
@@ -30,6 +32,10 @@ def parse_args():
     parser.add_argument("--upstream-base-url", default=DEFAULT_UPSTREAM_BASE_URL)
     parser.add_argument("--upstream-model", default=DEFAULT_UPSTREAM_MODEL)
     parser.add_argument("--upstream-api-key-env", default=DEFAULT_UPSTREAM_API_KEY_ENV)
+    parser.add_argument("--allowed-models", nargs="+", default=list(DEFAULT_ALLOWED_MODELS),
+                        help="Space-separated model IDs exposed through the relay.")
+    parser.add_argument("--relay-api-key", default=DEFAULT_RELAY_API_KEY,
+                        help="API key required by clients. Empty or 'none' disables auth.")
     return parser.parse_args()
 
 
@@ -221,9 +227,19 @@ def _upstream_headers(api_key):
     }
 
 
+def _resolve_upstream_model(handler, requested_model=None):
+    if requested_model:
+        if requested_model in handler.server.anthropic_model_aliases:
+            return handler.server.upstream_model
+        if requested_model not in handler.server.allowed_models:
+            raise ValueError(f"Model not allowed: {requested_model}")
+        return requested_model
+    return handler.server.upstream_model
+
+
 def _prepare_upstream_payload(handler, body):
     payload = copy.deepcopy(body)
-    payload["model"] = handler.server.upstream_model
+    payload["model"] = _resolve_upstream_model(handler, body.get("model"))
     messages = payload.get("messages", [])
     if not isinstance(messages, list):
         raise ValueError("messages must be a list")
@@ -255,6 +271,16 @@ def _public_anthropic_models(handler):
                 "created_at": "2026-01-01T00:00:00Z",
             }
         )
+    for model_id in handler.server.allowed_models:
+        if model_id not in handler.server.anthropic_model_aliases:
+            models.append(
+                {
+                    "type": "model",
+                    "id": model_id,
+                    "display_name": model_id,
+                    "created_at": "2026-01-01T00:00:00Z",
+                }
+            )
     return models
 
 
@@ -262,6 +288,18 @@ def _public_model_id(handler, requested_model=None):
     if requested_model:
         return requested_model
     return handler.server.anthropic_model_aliases[0]
+
+
+def _public_openai_model_id(handler, requested_model=None):
+    if requested_model and requested_model in handler.server.allowed_models:
+        return requested_model
+    return handler.server.upstream_model
+
+
+def _set_public_openai_model(payload, model_id):
+    if isinstance(payload, dict) and model_id:
+        payload["model"] = model_id
+    return payload
 
 
 def _thinking_signature(reasoning_text):
@@ -469,7 +507,7 @@ def _anthropic_messages_to_openai(messages):
 
 def _prepare_anthropic_upstream_payload(handler, body):
     payload = {
-        "model": handler.server.upstream_model,
+        "model": _resolve_upstream_model(handler, body.get("model")),
         "messages": _anthropic_system_to_messages(body.get("system")) + _anthropic_messages_to_openai(body.get("messages", [])),
         "stream": bool(body.get("stream")),
     }
@@ -635,7 +673,7 @@ def _store_streamed_messages(handler, states):
         handler.server.reasoning_cache.store_from_message(message)
 
 
-def _forward_stream(handler, request):
+def _forward_stream(handler, request, model_id):
     states = {}
     with urllib.request.urlopen(request, timeout=300) as response:
         handler.send_response(response.status)
@@ -649,19 +687,26 @@ def _forward_stream(handler, request):
             line = response.readline()
             if not line:
                 break
-            handler.wfile.write(line)
-            handler.wfile.flush()
 
             decoded = line.decode("utf-8", errors="replace").strip()
             if not decoded.startswith("data: "):
+                handler.wfile.write(line)
+                handler.wfile.flush()
                 continue
             data = decoded[6:]
             if data == "[DONE]":
+                handler.wfile.write(line)
+                handler.wfile.flush()
                 break
             try:
                 chunk = json.loads(data)
             except json.JSONDecodeError:
+                handler.wfile.write(line)
+                handler.wfile.flush()
                 continue
+            chunk = _set_public_openai_model(chunk, model_id)
+            handler.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False, separators=(',', ':'))}\n\n".encode("utf-8"))
+            handler.wfile.flush()
             _extract_chunk_messages(chunk, states)
 
     _store_streamed_messages(handler, states)
@@ -867,10 +912,11 @@ def _forward_anthropic_stream(handler, request, model_id):
     _store_streamed_messages(handler, states)
 
 
-def _forward_json(handler, request):
+def _forward_json(handler, request, model_id):
     with urllib.request.urlopen(request, timeout=300) as response:
         raw_body = response.read()
         payload = _normalize_upstream_payload(json.loads(raw_body.decode("utf-8")))
+        payload = _set_public_openai_model(payload, model_id)
         for choice in payload.get("choices", []):
             message = choice.get("message")
             if isinstance(message, dict):
@@ -928,11 +974,12 @@ def _proxy_chat_completions(handler):
         method="POST",
     )
 
+    requested_model = _public_openai_model_id(handler, body.get("model"))
     try:
         if upstream_payload.get("stream"):
-            _forward_stream(handler, request)
+            _forward_stream(handler, request, requested_model)
         else:
-            _forward_json(handler, request)
+            _forward_json(handler, request, requested_model)
     except urllib.error.HTTPError as error:
         body = error.read()
         handler.send_response(error.code)
@@ -983,17 +1030,17 @@ def _proxy_anthropic_messages(handler):
 
 
 def _models_payload(handler):
-    model_id = handler.server.upstream_model
+    models = []
+    for model_id in handler.server.allowed_models:
+        models.append({
+            "id": model_id,
+            "object": "model",
+            "created": 0,
+            "owned_by": "relay",
+        })
     return {
         "object": "list",
-        "data": [
-            {
-                "id": model_id,
-                "object": "model",
-                "created": 0,
-                "owned_by": "relay",
-            }
-        ],
+        "data": models,
     }
 
 
@@ -1022,7 +1069,26 @@ def _anthropic_model_payload(handler, model_id):
 class RelayHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def _check_auth(self):
+        relay_key = self.server.relay_api_key
+        if not relay_key or relay_key.lower() == "none":
+            return True
+        auth_header = self.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            token = auth_header[7:]
+        else:
+            token = auth_header or self.headers.get("x-api-key", "")
+        return token == relay_key
+
+    def _require_auth(self):
+        if not self._check_auth():
+            _send_json(self, 401, {"error": {"message": "Invalid or missing API key", "type": "authentication_error"}})
+            return False
+        return True
+
     def do_GET(self):
+        if not self._require_auth():
+            return
         path = _request_path(self)
         if path in {"/openai/v1/models", "/openai/models"}:
             _send_json(self, 200, _models_payload(self))
@@ -1042,6 +1108,8 @@ class RelayHandler(BaseHTTPRequestHandler):
         _send_json(self, 404, {"error": {"message": "Not found", "type": "invalid_request_error"}})
 
     def do_POST(self):
+        if not self._require_auth():
+            return
         path = _request_path(self)
         if path in {"/v1/messages", "/messages"}:
             _proxy_anthropic_messages(self)
@@ -1061,12 +1129,16 @@ def create_server(
     upstream_base_url=DEFAULT_UPSTREAM_BASE_URL,
     upstream_model=DEFAULT_UPSTREAM_MODEL,
     upstream_api_key_env=DEFAULT_UPSTREAM_API_KEY_ENV,
+    allowed_models=DEFAULT_ALLOWED_MODELS,
+    relay_api_key=DEFAULT_RELAY_API_KEY,
     anthropic_model_aliases=DEFAULT_ANTHROPIC_MODEL_ALIASES,
 ):
     server = ThreadingHTTPServer((host, port), RelayHandler)
     server.upstream_base_url = upstream_base_url
     server.upstream_model = upstream_model
     server.upstream_api_key_env = upstream_api_key_env
+    server.allowed_models = tuple(allowed_models)
+    server.relay_api_key = relay_api_key
     server.anthropic_model_aliases = tuple(anthropic_model_aliases)
     server.reasoning_cache = ReasoningCache()
     return server
@@ -1080,12 +1152,19 @@ def main():
         upstream_base_url=args.upstream_base_url,
         upstream_model=args.upstream_model,
         upstream_api_key_env=args.upstream_api_key_env,
+        allowed_models=args.allowed_models,
+        relay_api_key=args.relay_api_key,
     )
     print(
         f"Relay listening on http://{args.host}:{args.port}/v1 using model {args.upstream_model} "
         f"and env var {args.upstream_api_key_env}",
         flush=True,
     )
+    if args.relay_api_key and args.relay_api_key.lower() != "none":
+        print(f"Relay API key auth enabled", flush=True)
+    else:
+        print(f"Relay API key auth DISABLED (no key set)", flush=True)
+    print(f"Allowed models: {', '.join(args.allowed_models)}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
